@@ -1,44 +1,40 @@
 ﻿import express from 'express';
-import User from '../models/User.js';
-import Game from '../models/Game.js';
+import { dailyBonusAvailable, findUserById, historyForUser, leaderboard, updateUser } from '../utils/store.js';
 import { authMiddleware, makeUserPayload } from '../utils/auth.js';
+import { AVATARS } from './auth.js';
 
 const router = express.Router();
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 router.get('/profile', authMiddleware, async (req, res) => {
-  const user = await User.findById(req.user.id);
+  const user = await findUserById(req.user.id);
   if (!user) return res.status(404).json({ error: 'Not found' });
-  res.json({ user: await makeUserPayload(user) });
+  res.json({ user: makeUserPayload(user) });
 });
 
 router.post('/profile', authMiddleware, async (req, res) => {
   const { avatar } = req.body || {};
-  const user = await User.findById(req.user.id);
+  if (avatar && !AVATARS.includes(avatar)) return res.status(400).json({ error: 'Invalid avatar' });
+  const user = await updateUser(req.user.id, avatar ? { avatar } : {});
   if (!user) return res.status(404).json({ error: 'Not found' });
-  if (avatar) user.avatar = String(avatar).slice(0, 4);
-  await user.save();
-  res.json({ user: await makeUserPayload(user) });
+  res.json({ user: makeUserPayload(user) });
 });
 
 router.post('/daily-bonus', authMiddleware, async (req, res) => {
-  const user = await User.findById(req.user.id);
+  const user = await findUserById(req.user.id);
   if (!user) return res.status(404).json({ error: 'Not found' });
-  const now = Date.now();
-  const last = user.dailyBonusAt ? new Date(user.dailyBonusAt).getTime() : 0;
-  if (now - last < 24*60*60*1000) {
-    return res.status(400).json({ error: 'Daily bonus already claimed', nextAt: new Date(last + 24*60*60*1000).toISOString() });
+  if (!dailyBonusAvailable(user)) {
+    return res.status(400).json({ error: 'Daily bonus already claimed', nextAt: new Date(new Date(user.dailyBonusAt).getTime() + DAY_MS).toISOString() });
   }
   const bonus = 100 + Math.floor(Math.random() * 100);
-  user.coins += bonus;
-  user.dailyBonusAt = new Date(now);
-  await user.save();
-  res.json({ bonus, user: await makeUserPayload(user) });
+  const updated = await updateUser(user.id, { coins: user.coins + bonus, dailyBonusAt: new Date() });
+  res.json({ bonus, user: makeUserPayload(updated) });
 });
 
 router.get('/history', authMiddleware, async (req, res) => {
-  const games = await Game.find({ 'players.userId': req.user.id }).sort({ createdAt: -1 }).limit(30).lean();
+  const games = await historyForUser(req.user.id, 30);
   res.json({ games: games.map(g => ({
-    id: g._id.toString(),
+    id: g.id,
     mode: g.mode,
     roomCode: g.roomCode,
     createdAt: g.createdAt,
@@ -50,10 +46,10 @@ router.get('/history', authMiddleware, async (req, res) => {
 });
 
 router.get('/leaderboard', async (_req, res) => {
-  const users = await User.find().sort({ wins: -1, coins: -1 }).limit(20).lean();
-  res.json({ leaderboard: users.map((u, i) => ({
-    rank: i+1,
-    id: u._id.toString(),
+  const rows = await leaderboard(20);
+  res.json({ leaderboard: rows.map((u, i) => ({
+    rank: i + 1,
+    id: u.id,
     username: u.username,
     avatar: u.avatar,
     wins: u.wins,

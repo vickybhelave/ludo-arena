@@ -1,271 +1,356 @@
 ﻿import { nanoid } from 'nanoid';
-import { makeInitialState, rollDice, movableTokens, applyMove, hasAnyMove, nextTurnIndex, colorsForCount } from '../game/ludo.js';
-import GameModel from '../models/Game.js';
-import User from '../models/User.js';
+import {
+  colorsForCount, makeInitialState, applyRoll, commitMove,
+  pickBotMove, nextTurnIndex, MODES,
+} from '../game/ludo.js';
+import { createGame, findUserById, updateUser } from '../utils/store.js';
 
-const rooms = new Map(); // code -> room
-const playerRoom = new Map(); // playerId -> code
-const socketIndex = new Map(); // socketId -> {playerId, roomCode}
+export const rooms = new Map();       // code -> room
+export const playerRoom = new Map();  // stable playerId -> code
+export const socketIndex = new Map(); // socketId -> { playerId, roomCode }
 
-function makePlayer({ id, username, avatar, isComputer=false, userId=null }) {
-  return { id, username, avatar, isComputer, userId };
+const botTimers = new Map(); // code -> timeout
+const DISCONNECT_SKIP_MS = 25000;
+const DISCONNECT_EVICT_MS = 90000;
+
+function clearBotTimer(code) {
+  const t = botTimers.get(code);
+  if (t) { clearTimeout(t); botTimers.delete(code); }
 }
 
-function roomSummary(room) {
+export function publicRoomState(room) {
+  return {
+    ...room.state,
+    code: room.code,
+    maxPlayers: room.maxPlayers,
+    isPrivate: room.isPrivate,
+    hostId: room.hostId,
+  };
+}
+
+export function roomSummary(room) {
   return {
     code: room.code,
     mode: room.mode,
     status: room.state.status,
     maxPlayers: room.maxPlayers,
     hostId: room.hostId,
-    players: room.state.players.map(p => ({ id: p.id, username: p.username, avatar: p.avatar, color: p.color, isComputer: p.isComputer, connected: p.connected !== false, rank: p.rank, finishedCount: p.finishedCount })),
+    players: room.state.players.map(p => ({
+      id: p.id, username: p.username, avatar: p.avatar, color: p.color,
+      isComputer: p.isComputer, connected: p.connected !== false, rank: p.rank, finishedCount: p.finishedCount,
+    })),
   };
 }
 
-function publicRoomState(room) {
-  return {
-    ...room.state,
-    code: room.code,
-    maxPlayers: room.maxPlayers,
-    hostId: room.hostId,
-  };
-}
-
-function emitRoom(io, room) {
+export function emitRoom(io, room) {
   io.to(room.code).emit('room:state', publicRoomState(room));
 }
 
-function pickBotMove(state, playerIndex, dice) {
-  const moves = movableTokens(state, playerIndex, dice);
-  if (!moves.length) return null;
-  const p = state.players[playerIndex];
-  // prefer: finish, capture, leave base, advance furthest
-  let best = moves[0], bestScore = -999;
-  for (const t of moves) {
-    const pos = p.tokens[t];
-    let score = pos;
-    if (pos === -1) score = 50; // enter
-    const next = pos === -1 ? 0 : pos + dice;
-    if (next === 57) score = 1000;
-    // capture heuristic
-    if (next >=0 && next <= 50) {
-      const g = ( ( {red:0,green:13,yellow:26,blue:39}[p.color] + next ) % 52 );
-      const safe = new Set([0,8,13,21,26,34,39,47]).has(g);
-      if (!safe) {
-        for (let pi=0; pi<state.players.length; pi++) {
-          if (pi===playerIndex) continue;
-          for (const op of state.players[pi].tokens) {
-            if (op>=0 && op<=50) {
-              const og = (({red:0,green:13,yellow:26,blue:39}[state.players[pi].color] + op) % 52);
-              if (og===g) score += 200;
-            }
-          }
-        }
-      }
-    }
-    if (score > bestScore) { bestScore = score; best = t; }
-  }
-  return best;
+function finish(io, room) {
+  clearBotTimer(room.code);
+  persistGame(room);
+  io.to(room.code).emit('game:over', {
+    winnerRanks: room.state.winnerRanks,
+    players: room.state.players,
+    winner: room.state.players.find(p => p.rank === 1) || null,
+  });
+  room.finishedAt = Date.now();
+  setTimeout(() => {
+    if (rooms.get(room.code) === room) rooms.delete(room.code);
+  }, 10 * 60 * 1000).unref?.();
 }
 
 async function persistGame(room) {
   try {
-    const winner = room.state.players.find(p => p.rank === 1);
-    const doc = await GameModel.create({
+    const s = room.state;
+    const winner = s.players.find(p => p.rank === 1);
+    await createGame({
       roomCode: room.code,
       mode: room.mode,
-      players: room.state.players.map(p => ({
+      players: s.players.map(p => ({
         userId: p.userId || null,
         username: p.username,
         avatar: p.avatar,
         color: p.color,
         isComputer: !!p.isComputer,
-        result: p.rank === 1 ? 'win' : (p.rank ? ank- : 'lose'),
+        result: p.rank === 1 ? 'win' : (p.rank ? `rank-${p.rank}` : 'lose'),
         rank: p.rank || null,
       })),
       winnerId: winner?.userId || null,
       winnerName: winner?.username || null,
       status: 'finished',
-      moves: room.state.moveLog.length,
+      moves: s.moveLog.length,
       endedAt: new Date(),
     });
-    // update user stats
-    for (const p of room.state.players) {
+    for (const p of s.players) {
       if (!p.userId) continue;
-      const u = await User.findById(p.userId);
+      const u = await findUserById(p.userId);
       if (!u) continue;
-      u.gamesPlayed += 1;
-      if (p.rank === 1) { u.wins += 1; u.coins += 100; }
-      else { u.losses += 1; u.coins += 20; }
-      // captured count approximation from move log
-      const caps = room.state.moveLog.filter(m => m.events?.some(e => e.type==='capture' && e.by === room.state.players.indexOf(p))).length;
-      u.tokensCaptured += caps;
-      await u.save();
+      const captures = s.moveLog.reduce((n, m) => n + (m.events || []).filter(e => e.type === 'capture' && e.by === s.players.indexOf(p)).length, 0);
+      const win = p.rank === 1;
+      const coins = (win ? 100 : 20) + captures * 10;
+      await updateUser(u.id, {
+        gamesPlayed: (u.gamesPlayed || 0) + 1,
+        wins: (u.wins || 0) + (win ? 1 : 0),
+        losses: (u.losses || 0) + (win ? 0 : 1),
+        coins: (u.coins || 0) + coins,
+        tokensCaptured: (u.tokensCaptured || 0) + captures,
+      });
     }
-    return doc;
-  } catch (e) {
-    console.error('persistGame error', e.message);
+  } catch (err) {
+    console.error('persistGame:', err.message);
   }
 }
 
-function scheduleBotTurn(io, room) {
+export function scheduleBotTurn(io, room, delay = 800) {
+  clearBotTimer(room.code);
   const s = room.state;
-  if (s.status !== 'playing') return;
+  if (!s || s.status !== 'playing') return;
   const p = s.players[s.turnIndex];
   if (!p || !p.isComputer || p.rank != null) return;
-  setTimeout(() => {
-    try { botStep(io, room); } catch(e) { console.error('botStep', e); }
-  }, 900);
+  const t = setTimeout(() => {
+    botTimers.delete(room.code);
+    try { stepTurn(io, room, s.turnIndex, { isBot: true, rng: Math.random }); }
+    catch (err) { console.error('bot turn:', err.message); }
+  }, delay);
+  botTimers.set(room.code, t);
 }
 
-function botStep(io, room) {
+// Unified turn execution for a human or bot: roll, then (if bot or forced) move.
+export function stepTurn(io, room, playerIndex, { isBot = false, rng = Math.random, preRolled = false } = {}) {
   const s = room.state;
-  if (s.status !== 'playing') return;
-  const pi = s.turnIndex;
-  const p = s.players[pi];
-  if (!p || !p.isComputer || p.rank != null) return;
+  if (!s || s.status !== 'playing' || s.turnIndex !== playerIndex) return { error: 'Not your turn' };
+  if (s.diceRolled && !preRolled) return { error: 'Dice already rolled' };
 
-  if (!s.diceRolled) {
-    const dice = rollDice();
-    s.dice = dice;
-    s.diceRolled = true;
-    s.lastAction = { type:'roll', playerIndex: pi, dice };
-    // three sixes rule
-    if (dice === 6) s.consecutiveSixes = (s.consecutiveSixes || 0) + 1;
-    else s.consecutiveSixes = 0;
-    emitRoom(io, room);
-    io.to(room.code).emit('game:dice', { playerIndex: pi, dice });
-
-    if (s.consecutiveSixes >= 3) {
-      s.consecutiveSixes = 0;
-      s.diceRolled = false;
-      s.dice = null;
-      s.lastAction = { type:'three_sixes', playerIndex: pi };
-      s.turnIndex = nextTurnIndex(s, pi);
-      emitRoom(io, room);
-      scheduleBotTurn(io, room);
-      return;
-    }
-
-    if (!hasAnyMove(s, pi, dice)) {
-      setTimeout(() => {
-        s.diceRolled = false;
-        s.dice = null;
-        if (dice !== 6) s.turnIndex = nextTurnIndex(s, pi);
-        else s.consecutiveSixes = 0; // six but no move (shouldn't happen normally) -> pass turn
-        if (dice === 6) s.turnIndex = nextTurnIndex(s, pi);
-        emitRoom(io, room);
-        scheduleBotTurn(io, room);
-      }, 700);
-      return;
-    }
-
-    setTimeout(() => {
-      const tokenIndex = pickBotMove(s, pi, dice);
-      if (tokenIndex == null) { s.diceRolled=false; s.turnIndex=nextTurnIndex(s,pi); emitRoom(io,room); scheduleBotTurn(io,room); return; }
-      const result = applyMove(s, pi, tokenIndex, dice);
-      if (result.error) { s.diceRolled=false; s.turnIndex=nextTurnIndex(s,pi); emitRoom(io,room); scheduleBotTurn(io,room); return; }
-      room.state = result.state;
-      room.state.diceRolled = false;
-      const rolledSix = dice === 6;
-      const extra = result.extraTurn || rolledSix;
-      if (!extra) {
-        room.state.turnIndex = nextTurnIndex(room.state, pi);
-        room.state.consecutiveSixes = 0;
-      } else {
-        // keep turn; consecutiveSixes already tracked
-        if (!rolledSix) room.state.consecutiveSixes = 0;
-      }
-      room.state.dice = null;
-      emitRoom(io, room);
-      if (room.state.status === 'finished') { persistGame(room); io.to(room.code).emit('game:over', { winnerRanks: room.state.winnerRanks, players: room.state.players }); return; }
-      scheduleBotTurn(io, room);
-    }, 700);
+  const r = preRolled ? null : applyRoll(s, playerIndex, rng);
+  if (r?.error) return r;
+  room.state = r ? r.state : s;
+  const dice = r ? r.dice : room.state.dice;
+  const moves = r ? r.moves : null;
+  io.to(room.code).emit('game:dice', { playerIndex, dice, bot: isBot });
+  if (r?.skipped) {
+    io.to(room.code).emit('game:event', { type: 'three_sixes', playerIndex });
+  } else if (r?.noMoves) {
+    io.to(room.code).emit('game:event', { type: 'no_moves', playerIndex, dice });
   }
+  emitRoom(io, room);
+  if (r?.skipped || r?.noMoves) {
+    scheduleBotTurn(io, room);
+    return { ok: true, dice, skipped: !!r.skipped, noMoves: !!r.noMoves };
+  }
+  if (!isBot) {
+    return { ok: true, dice, moves: moves || [] };
+  }
+
+  // Bot chooses a token after a short visual delay
+  const delay = 650;
+  const t = setTimeout(() => {
+    botTimers.delete(room.code);
+    if (!room.state || !room.state.diceRolled || room.state.turnIndex !== playerIndex) return;
+    const tokenIndex = pickBotMove(room.state, playerIndex, dice);
+    if (tokenIndex == null) {
+      room.state.diceRolled = false;
+      room.state.dice = null;
+      room.state.turnIndex = nextTurnIndex(room.state, playerIndex);
+      emitRoom(io, room);
+      scheduleBotTurn(io, room);
+      return;
+    }
+    completeMove(io, room, playerIndex, tokenIndex, { isBot: true });
+  }, delay);
+  botTimers.set(room.code, t);
+  return { ok: true, dice, moves: moves || [], botMoving: true };
 }
 
-function ensureRoom(code) { return rooms.get(String(code||'').toUpperCase()); }
+export function completeMove(io, room, playerIndex, tokenIndex, { isBot = false } = {}) {
+  const s = room.state;
+  if (!s || s.status !== 'playing' || s.turnIndex !== playerIndex) return { error: 'Not your turn' };
+  const result = commitMove(s, playerIndex, tokenIndex);
+  if (result.error) return result;
+  room.state = result.state;
+  io.to(room.code).emit('game:move', { playerIndex, tokenIndex, events: result.events, dice: s.dice, bot: isBot });
+  emitRoom(io, room);
+  if (room.state.status === 'finished') {
+    finish(io, room);
+  } else {
+    scheduleBotTurn(io, room);
+  }
+  return { ok: true, events: result.events, captured: result.captured, extraTurn: result.extraTurn };
+}
 
-function createRoom({ host, maxPlayers=4, mode='classic', isPrivate=false }) {
-  const code = nanoid(6).toUpperCase();
-  const room = {
-    code,
-    mode,
-    maxPlayers,
-    isPrivate,
-    hostId: host.id,
-    state: null,
-    createdAt: Date.now(),
-  };
-  const colors = colorsForCount(maxPlayers);
-  room.state = makeInitialState({ mode, players: [{...host, color: colors[0], connected: true}] });
-  room.state.status = 'waiting';
+export function ensureRoom(code) {
+  return rooms.get(String(code || '').toUpperCase());
+}
+
+export function createRoom({ host, maxPlayers = 4, mode = 'classic', isPrivate = false }) {
+  if (!MODES[mode]) throw new Error('Invalid game mode');
+  if (![2, 3, 4].includes(Number(maxPlayers))) throw new Error('Players must be 2, 3 or 4');
+  const code = nanoid(6).toUpperCase().replace(/[^A-Z0-9]/g, 'A');
+  const room = { code, mode, maxPlayers: Number(maxPlayers), isPrivate, hostId: host.id, state: null, createdAt: Date.now() };
+  const colors = colorsForCount(room.maxPlayers);
+  room.state = makeInitialState({ mode, status: 'waiting', players: [{ ...host, color: colors[0] }] });
   rooms.set(code, room);
   playerRoom.set(host.id, code);
   return room;
 }
 
-function joinRoom(room, player) {
-  if (room.state.players.length >= room.maxPlayers) throw new Error('Room is full');
+export function joinRoom(room, player) {
   if (room.state.status !== 'waiting') throw new Error('Game already started');
-  if (room.state.players.find(p => p.id === player.id)) return room;
+  const existing = room.state.players.find(p => p.id === player.id);
+  if (existing) {
+    existing.connected = true;
+    existing._dcSince = null;
+    existing.username = player.username;
+    existing.avatar = player.avatar;
+    playerRoom.set(player.id, room.code);
+    return { room, reconnected: true, player: existing };
+  }
+  if (room.state.players.length >= room.maxPlayers) throw new Error('Room is full');
   const colors = colorsForCount(room.maxPlayers);
-  player.color = colors[room.state.players.length];
-  player.connected = true;
-  room.state.players.push({ ...player, seat: room.state.players.length, tokens:[-1,-1,-1,-1], finishedCount:0, rank:null });
+  const seat = room.state.players.length;
+  const seated = {
+    ...player,
+    seat,
+    color: colors[seat],
+    connected: true,
+    tokens: [-1, -1, -1, -1],
+    finishedCount: 0,
+    rank: null,
+  };
+  room.state.players.push(seated);
   playerRoom.set(player.id, room.code);
-  return room;
+  return { room, reconnected: false, player: seated };
 }
 
-function addBot(room) {
+export function addBot(room) {
+  if (room.state.status !== 'waiting') throw new Error('Game already started');
   if (room.state.players.length >= room.maxPlayers) throw new Error('Room is full');
   const colors = colorsForCount(room.maxPlayers);
-  const idx = room.state.players.length;
-  const bot = { id: 'bot_'+nanoid(6), username: Bot , avatar: '🤖', isComputer: true, userId: null, color: colors[idx], connected: true, seat: idx, tokens:[-1,-1,-1,-1], finishedCount:0, rank:null };
+  const seat = room.state.players.length;
+  const bot = {
+    id: `bot_${nanoid(6)}`,
+    username: `Computer ${seat}`,
+    avatar: '🤖',
+    isComputer: true,
+    userId: null,
+    color: colors[seat],
+    connected: true,
+    seat,
+    tokens: [-1, -1, -1, -1],
+    finishedCount: 0,
+    rank: null,
+  };
   room.state.players.push(bot);
   return bot;
 }
 
-function startRoom(room) {
-  if (room.state.players.length < 2) throw new Error('Need at least 2 players');
-  // fill colors properly
-  const colors = colorsForCount(room.maxPlayers);
-  room.state.players.forEach((p,i)=>{ p.color = colors[i]; p.seat=i; p.tokens=[-1,-1,-1,-1]; p.finishedCount=0; p.rank=null; });
-  room.state.status = 'playing';
-  room.state.turnIndex = 0;
-  room.state.dice = null;
-  room.state.diceRolled = false;
-  room.state.consecutiveSixes = 0;
-  room.state.winnerRanks = [];
-  room.state.moveLog = [];
-  room.state.startedAt = Date.now();
+export function fillWithBots(room) {
+  while (room.state.players.length < room.maxPlayers) addBot(room);
 }
 
-function leaveRoom(io, room, playerId) {
-  const p = room.state.players.find(x=>x.id===playerId);
+export function startRoom(room) {
+  if (room.state.status !== 'waiting') throw new Error('Game already started');
+  if (room.state.players.length < 2) throw new Error('Need at least 2 players');
+  const colors = colorsForCount(room.maxPlayers);
+  const players = room.state.players.map((p, i) => ({
+    ...p,
+    seat: i,
+    color: colors[i],
+    connected: p.isComputer ? true : p.connected !== false,
+  }));
+  room.state = makeInitialState({ mode: room.mode, status: 'playing', players });
+  room.state.startedAt = Date.now();
+  clearBotTimer(room.code);
+}
+
+export function disconnectPlayer(room, playerId) {
+  const p = room.state.players.find(x => x.id === playerId);
+  if (!p || p.isComputer) return;
+  p.connected = false;
+  p._dcSince = Date.now();
+}
+
+export function leaveRoom(io, room, playerId) {
+  clearBotTimer(room.code);
+  const p = room.state.players.find(x => x.id === playerId);
   if (!p) return;
   if (room.state.status === 'waiting') {
-    room.state.players = room.state.players.filter(x=>x.id!==playerId);
-    if (room.state.players.length === 0) { rooms.delete(room.code); return; }
+    room.state.players = room.state.players.filter(x => x.id !== playerId);
+    if (room.state.players.length === 0) {
+      rooms.delete(room.code);
+      return;
+    }
     if (room.hostId === playerId) room.hostId = room.state.players[0].id;
-    // reassign colors
     const colors = colorsForCount(room.maxPlayers);
-    room.state.players.forEach((pl,i)=>{ pl.color=colors[i]; pl.seat=i; });
+    room.state.players.forEach((pl, i) => { pl.color = colors[i]; pl.seat = i; });
   } else {
-    p.connected = false;
-    // if it's their turn, skip after timeout handled by reconnect/timeout; keep simple: auto skip
+    // Replace a human who explicitly leaves mid-game with a bot so the match can continue.
+    if (p.rank == null) {
+      p.isComputer = true;
+      p.connected = true;
+      p.username = `${p.username} (bot)`;
+      p.avatar = '🤖';
+      p.userId = null;
+      p._dcSince = null;
+    } else {
+      p.connected = false;
+    }
   }
   playerRoom.delete(playerId);
   emitRoom(io, room);
+  scheduleBotTurn(io, room);
 }
 
-function findMatchmaking(maxPlayers, player) {
+export function findMatchmaking(maxPlayers, mode, excludeId) {
   for (const room of rooms.values()) {
-    if (!room.isPrivate && room.mode==='classic' && room.maxPlayers===maxPlayers && room.state.status==='waiting' && room.state.players.length < room.maxPlayers) {
+    if (!room.isPrivate && room.mode === mode && room.maxPlayers === maxPlayers
+      && room.state.status === 'waiting'
+      && room.state.players.length < room.maxPlayers
+      && !room.state.players.some(p => p.id === excludeId)) {
       return room;
     }
   }
   return null;
 }
 
-export { rooms, playerRoom, socketIndex, roomSummary, publicRoomState, emitRoom, scheduleBotTurn, ensureRoom, createRoom, joinRoom, addBot, startRoom, leaveRoom, findMatchmaking, persistGame };
+export function tickWatchdog(io) {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    if (room.finishedAt && now - room.finishedAt > 10 * 60 * 1000) { rooms.delete(room.code); continue; }
+    if (room.state.status === 'waiting' && now - room.createdAt > 30 * 60 * 1000) { rooms.delete(room.code); continue; }
+    if (room.state.status !== 'playing') continue;
+    const s = room.state;
+    const current = s.players[s.turnIndex];
+    if (!current) continue;
+    if (current.connected === false && !current.isComputer) {
+      const since = current._dcSince || now;
+      current._dcSince = since;
+      if (now - since > DISCONNECT_SKIP_MS) {
+        s.dice = null;
+        s.diceRolled = false;
+        s.consecutiveSixes = 0;
+        s.lastAction = { type: 'disconnect_skip', playerIndex: s.turnIndex };
+        s.turnIndex = nextTurnIndex(s, s.turnIndex);
+        current._dcSince = now;
+        emitRoom(io, room);
+        scheduleBotTurn(io, room);
+      }
+    } else {
+      current._dcSince = null;
+    }
+    // evict long-disconnected players (replace with bot) to keep games alive
+    let evicted = false;
+    for (const p of s.players) {
+      if (!p.isComputer && p.connected === false && p._dcSince && now - p._dcSince > DISCONNECT_EVICT_MS && p.rank == null) {
+        p.isComputer = true;
+        p.connected = true;
+        p.username = `${p.username} (bot)`;
+        p.avatar = '🤖';
+        p.userId = null;
+        p._dcSince = null;
+        evicted = true;
+      }
+    }
+    if (evicted) { emitRoom(io, room); scheduleBotTurn(io, room); }
+  }
+}
